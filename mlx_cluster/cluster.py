@@ -1,8 +1,9 @@
+import heapq
+import math
 import warnings
 import numpy as np
 import mlx.core as mx
 from rdkit import DataStructs
-from rdkit.ML.Cluster import Butina
 from typing import Optional, Union
 
 _VALID_OUTPUTS = ("array", "matrix", "avg", "average")
@@ -82,9 +83,10 @@ def get_tanimoto(fps: mx.array, chunk_size: int = 5000, output: str = "array"):
         # computer intersection
         intersections = mx.matmul(chunk_fps, fps[:width].T)
 
-        # Tanimoto calc
+        # Tanimoto calc: clamp union floor to 1.0 so exact integer ratios carry no 1e-7 drift
+        # (and all-zero fingerprint pairs yield 0.0 similarity instead of NaN).
         union = chunk_bits + bits_set[:width].T - intersections
-        tanimoto_sim = intersections / (union + 1e-7)
+        tanimoto_sim = intersections / mx.maximum(union, 1.0)
 
         # one eval per chunk; use zero-copy NumPy views. Keep mx.array referenced to prevent memory corruption.
         if output == "array":
@@ -107,32 +109,245 @@ def get_tanimoto(fps: mx.array, chunk_size: int = 5000, output: str = "array"):
                 total_sim_sum += float(view[row_idx - i, :row_idx].sum(dtype=np.float64))
 
     # final outputs
-    if output == "array" or output == "matrix":
+    if output == "matrix":
+        # Self-distance is always 0.0, including for all-zero fingerprints.
+        np.fill_diagonal(results, 0.0)
+        return results
+    if output == "array":
         return results
     total_pairs = (n * (n - 1)) / 2
     avg_sim = total_sim_sum / total_pairs
     return avg_sim
 
 
-def butina(fingerprints: mx.array, cutoff: float = 0.2, chunk_size: int = 5000) -> list:
+def _butina_from_csr(
+    indptr: np.ndarray,
+    indices: np.ndarray,
+    reordering: bool = False,
+) -> list[tuple[int, ...]]:
     """
-    Cluster fingerprints.
-    :param fingerprints: mx.array
-        A list of RDKit molecular fingerprints.
-    :param cutoff: float
-        Set the cluster threshold.
-    :param chunk_size: int
-        The number of rows processed at a time, to keep under GPU buffer limits.
-    :return:
-        A list of clusters, largest first. Each cluster is a tuple of molecule indices whose
-        first element is the cluster centroid.
+    Greedy Taylor-Butina clustering on symmetric CSR adjacency arrays (excluding self),
+    matching RDKit ``Butina.ClusterData`` tie-breaking and cluster member ordering exactly.
+
+    For each node ``u``, ``indices[indptr[u]:indptr[u + 1]]`` must contain all neighbors
+    ``v != u`` in strictly ascending index order.
     """
-    # tanimoto matrix
-    distance_matrix = get_tanimoto(fingerprints, chunk_size=chunk_size, output='matrix')
-    # cluster
-    clusters = Butina.ClusterData(distance_matrix, len(fingerprints), cutoff, isDistData=True)
-    clusters = sorted(clusters, key=len, reverse=True)
+    n = int(indptr.shape[0] - 1)
+    seen = np.zeros(n, dtype=bool)
+    deg = np.diff(indptr)
+    clusters: list[tuple[int, ...]] = []
+
+    if not reordering:
+        # Sort by (degree, idx) descending — matches RDKit Butina.ClusterData's
+        # sorted_indices = sorted([(len(nbrs), idx) ...], reverse=True).
+        order = np.lexsort((-np.arange(n, dtype=np.int64), -deg)).tolist()
+        for idx in order:
+            if seen[idx]:
+                continue
+            seen[idx] = True
+            start = int(indptr[idx])
+            end = int(indptr[idx + 1])
+            if start == end:
+                clusters.append((idx,))
+                continue
+            nbrs = indices[start:end]
+            unseen = nbrs[~seen[nbrs]]
+            if unseen.size:
+                seen[unseen] = True
+                clusters.append((idx, *unseen.tolist()))
+            else:
+                clusters.append((idx,))
+    else:
+        # Lazy-update max-heap keyed by (-unassigned_degree, -idx) — O((N + E) log N)
+        # instead of RDKit's O(N^2 log N) re-sort while preserving exact tie-breaking.
+        deg_arr = deg.astype(np.int64, copy=True)
+        nonzero_nodes = np.flatnonzero(deg_arr > 0)
+        heap = [(-int(deg_arr[idx]), -int(idx)) for idx in nonzero_nodes.tolist()]
+        heapq.heapify(heap)
+
+        while heap:
+            neg_d, neg_idx = heapq.heappop(heap)
+            idx = -neg_idx
+            if seen[idx] or -neg_d != int(deg_arr[idx]):
+                continue
+
+            seen[idx] = True
+            start = int(indptr[idx])
+            end = int(indptr[idx + 1])
+            nbrs = indices[start:end]
+            unseen = nbrs[~seen[nbrs]]
+            if unseen.size:
+                seen[unseen] = True
+                cluster_list = [idx, *unseen.tolist()]
+            else:
+                cluster_list = [idx]
+            clusters.append(tuple(cluster_list))
+
+            # Decrement remaining unseen-neighbor counts for all unseen points touching this cluster.
+            affected_chunks: list[np.ndarray] = []
+            for member in cluster_list:
+                ms = int(indptr[member])
+                me = int(indptr[member + 1])
+                if ms == me:
+                    continue
+                m_nbrs = indices[ms:me]
+                m_unseen = m_nbrs[~seen[m_nbrs]]
+                if m_unseen.size:
+                    deg_arr[m_unseen] -= 1
+                    affected_chunks.append(m_unseen)
+
+            if affected_chunks:
+                affected = affected_chunks[0] if len(affected_chunks) == 1 else np.unique(np.concatenate(affected_chunks))
+                rem_deg = deg_arr[affected]
+                keep = rem_deg > 0
+                if np.any(keep):
+                    for node_i, d_i in zip(affected[keep].tolist(), rem_deg[keep].tolist()):
+                        heapq.heappush(heap, (-d_i, -node_i))
+
+        # Remaining unseen points have 0 unseen neighbors; emit in descending idx order
+        # to match RDKit Butina.ClusterData's final singleton pass.
+        rem_nodes = np.flatnonzero(~seen)
+        for idx in rem_nodes[::-1].tolist():
+            clusters.append((idx,))
+
+    clusters.sort(key=len, reverse=True)
     return clusters
+
+
+def butina(
+    fingerprints: mx.array,
+    cutoff: float = 0.2,
+    chunk_size: int = 5000,
+    reordering: bool = False,
+) -> list:
+    """
+    Cluster binary molecular fingerprints using GPU-accelerated Taylor-Butina clustering.
+
+    Evaluates only the strict lower triangle of the pairwise Tanimoto distance matrix in
+    bounded ``chunk_size x chunk_size`` GPU tiles and extracts sparse neighbor lists
+    ``dist <= cutoff``, avoiding any ``O(N^2)`` full distance-matrix allocation.
+
+    :param fingerprints: mx.array
+        A 2D binary ``mx.array`` of shape ``(n_mols, n_bits)`` (e.g. produced by ``fp_to_mlx``).
+    :param cutoff: float
+        Tanimoto **distance** threshold (``1 - similarity``, in ``[0.0, 1.0]``). For example,
+        ``cutoff=0.2`` groups molecules with Tanimoto similarity ``>= 0.8``. Defaults to ``0.2``.
+    :param chunk_size: int
+        Tile width/height processed at a time on GPU to bound peak memory usage. Defaults to ``5000``.
+    :param reordering: bool
+        If ``True``, dynamically updates unassigned neighbor counts after each cluster is formed
+        so the next centroid always has the most unassigned neighbors (matching RDKit
+        ``Butina.ClusterData(..., reordering=True)``). Defaults to ``False``.
+    :return:
+        A list of clusters sorted largest first. Each cluster is a tuple of molecule indices
+        with the cluster centroid first and members in ascending index order.
+    """
+    if not isinstance(fingerprints, mx.array):
+        raise TypeError(f"fingerprints must be a 2D mx.array, got {type(fingerprints).__name__}!")
+    if fingerprints.ndim != 2:
+        raise ValueError(f"fingerprints must be a 2D mx.array of shape (n_mols, n_bits), got shape {fingerprints.shape}!")
+    if isinstance(cutoff, bool) or not isinstance(cutoff, (int, float, np.floating, np.integer)):
+        raise ValueError(f"cutoff must be a float in [0.0, 1.0], got {cutoff!r}!")
+    cutoff_f = float(cutoff)
+    if math.isnan(cutoff_f) or cutoff_f < 0.0 or cutoff_f > 1.0:
+        raise ValueError(f"cutoff must be in [0.0, 1.0], got {cutoff}!")
+    if isinstance(chunk_size, bool) or not isinstance(chunk_size, (int, np.integer)) or chunk_size < 1:
+        raise ValueError(f"chunk_size must be an integer >= 1, got {chunk_size!r}!")
+    chunk_sz = int(chunk_size)
+
+    n = int(fingerprints.shape[0])
+    if n == 0:
+        return []
+    if n == 1:
+        return [(0,)]
+    if cutoff_f == 1.0:
+        # Every pair of binary fingerprints has Tanimoto distance <= 1.0.
+        return [(n - 1, *range(n - 1))]
+
+    fps = fingerprints.astype(mx.float32)
+    bits_set = mx.sum(fps, axis=1, keepdims=True)
+
+    # Enumerate strict lower-triangle tiles: outer row block i, inner col block j <= i.
+    # Within each tile np.flatnonzero scans in row-major order, so for any fixed u:
+    #   - all < u neighbors appear in strictly ascending order across row_chunks
+    #   - all > u neighbors appear in strictly ascending order across col_chunks
+    tiles: list[tuple[int, int, int, int]] = []
+    for i in range(0, n, chunk_sz):
+        end_i = min(i + chunk_sz, n)
+        for j in range(0, i + 1, chunk_sz):
+            end_j = min(j + chunk_sz, n)
+            tiles.append((i, end_i, j, end_j))
+
+    def _launch_tile(i: int, end_i: int, j: int, end_j: int) -> tuple[mx.array, mx.array]:
+        bi = end_i - i
+        intersections = mx.matmul(fps[i:end_i], fps[j:end_j].T)
+        union = bits_set[i:end_i] + bits_set[j:end_j].T - intersections
+        dist = 1.0 - intersections / mx.maximum(union, 1.0)
+        hit_mask = dist <= cutoff_f
+        if i == j:
+            # Keep only strict lower triangle (r > c) on diagonal tiles.
+            idx_b = mx.arange(bi, dtype=mx.int32)
+            hit_mask = hit_mask & (idx_b[:, None] > idx_b[None, :])
+        row_any = mx.any(hit_mask, axis=1)
+        mx.async_eval(hit_mask, row_any)
+        return hit_mask, row_any
+
+    row_chunks: list[np.ndarray] = []
+    col_chunks: list[np.ndarray] = []
+
+    # Double-buffer GPU tile evaluation with CPU sparse index extraction to hide sync latency.
+    pending = _launch_tile(*tiles[0])
+    for t_idx, (i, end_i, j, end_j) in enumerate(tiles):
+        bi = end_i - i
+        bj = end_j - j
+        hit_mask, row_any = pending
+        if t_idx + 1 < len(tiles):
+            pending = _launch_tile(*tiles[t_idx + 1])
+
+        mx.eval(hit_mask, row_any)
+        # Keep mx.arrays referenced while reading zero-copy NumPy memoryviews.
+        active_r = np.flatnonzero(np.asarray(memoryview(row_any)))
+        if active_r.size == 0:
+            continue
+
+        mask_view = np.asarray(memoryview(hit_mask))
+        if active_r.size < bi * 0.5:
+            flat = np.flatnonzero(mask_view[active_r])
+            r_sub, cols_l = np.divmod(flat, bj)
+            rows_l = active_r[r_sub]
+        else:
+            flat = np.flatnonzero(mask_view)
+            rows_l, cols_l = np.divmod(flat, bj)
+
+        row_chunks.append((rows_l + i).astype(np.int32, copy=False))
+        col_chunks.append((cols_l + j).astype(np.int32, copy=False))
+
+    if not row_chunks:
+        # No neighbor pairs within cutoff: every molecule is its own singleton in descending idx order.
+        return [(idx,) for idx in range(n - 1, -1, -1)]
+
+    # Build symmetric CSR graph in vectorized C/NumPy without Python per-edge loops.
+    # Concatenating [r_all, c_all] puts all < u neighbors before all > u neighbors for every u,
+    # so a stable argsort on src preserves strictly ascending neighbor order per node.
+    r_all = np.concatenate(row_chunks)
+    c_all = np.concatenate(col_chunks)
+    del row_chunks, col_chunks
+
+    src = np.concatenate((r_all, c_all))
+    dst = np.concatenate((c_all, r_all))
+    del r_all, c_all
+
+    counts = np.bincount(src, minlength=n)
+    indptr = np.empty(n + 1, dtype=np.int64)
+    indptr[0] = 0
+    np.cumsum(counts, out=indptr[1:])
+    del counts
+
+    order = np.argsort(src, kind="stable")
+    indices = dst[order]
+    del order, src, dst
+
+    return _butina_from_csr(indptr, indices, reordering=bool(reordering))
 
 
 def _split_key(key):
