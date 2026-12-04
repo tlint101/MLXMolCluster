@@ -1,4 +1,4 @@
-[![PyPI version](https://img.shields.io/pypi/v/mlx-mol-cluster.svg?logo=pypi&logoColor=white)](https://pypi.org/project/mlx-mol-cluster/)
+[![MLX-Mol-Cluster](https://img.shields.io/pypi/v/mlx-mol-cluster.svg?label=MLX-Mol-Cluster&logo=pypi&logoColor=white)](https://pypi.org/project/mlx-mol-cluster/)
 [![Python Versions](https://img.shields.io/badge/python-3.11+-blue.svg?logo=python&logoColor=white)](https://pypi.org/project/mlx-mol-cluster/)
 [![MLX](https://img.shields.io/badge/MLX-0.31.0+-black?logo=apple&labelColor=gray)](https://github.com/ml-explore/mlx)
 
