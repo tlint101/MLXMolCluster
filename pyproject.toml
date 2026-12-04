@@ -1,5 +1,5 @@
 [project]
-name = "mlxmolcluster"
+name = "mlx-mol-cluster"
 version = "0.3.0"
 description = "Clustering molecules and generating 3D conformers using Apple Silicon GPU"
 authors = [{ name = "Tony Eight Lin" }]

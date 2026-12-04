@@ -1,5 +1,5 @@
-[![PyPI version](https://img.shields.io/pypi/v/mlxmolcluster.svg?logo=pypi&logoColor=white)](https://pypi.org/project/mlxmolcluster/)
-[![Python Versions](https://img.shields.io/badge/python-3.11+-blue.svg?logo=python&logoColor=white)](https://pypi.org/project/mlxmolcluster/)
+[![PyPI version](https://img.shields.io/pypi/v/mlx-mol-cluster.svg?logo=pypi&logoColor=white)](https://pypi.org/project/mlx-mol-cluster/)
+[![Python Versions](https://img.shields.io/badge/python-3.11+-blue.svg?logo=python&logoColor=white)](https://pypi.org/project/mlx-mol-cluster/)
 [![MLX](https://img.shields.io/badge/MLX-0.31.0+-black?logo=apple&labelColor=gray)](https://github.com/ml-explore/mlx)
 
 # MLXMolCluster
@@ -22,9 +22,9 @@ Tutorial notebooks can be found [here](https://github.com/tlint101/MLXMolCluster
 ## Installation
 Install from PyPI:
 ```bash
-uv add mlxmolcluster
+uv add mlx-mol-cluster
 # or
-pip install mlxmolcluster
+pip install mlx-mol-cluster
 ```
 Or install directly from the GitHub repository:
 ```bash
